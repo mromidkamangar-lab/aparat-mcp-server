@@ -547,8 +547,14 @@ class AparatClient:
                     idx = 1 if await file_inputs.count() > 1 else 0
                     await file_inputs.nth(idx).set_input_files(str(video_path))
 
-                    # Wait until Aparat finishes upload and reveals #video-title
+                    # Wait until Aparat reveals #video-title, then wait up to 180s for background upload to finish
                     await page.locator("#video-title").wait_for(state="visible", timeout=120000)
+                    for _ in range(360):
+                        body_txt = await page.locator("body").inner_text()
+                        if ("در حال بارگذاری" not in body_txt) and ("درحال بارگذاری" not in body_txt):
+                            break
+                        await page.wait_for_timeout(500)
+                    await page.wait_for_timeout(500)
 
                     # Title
                     await page.locator("#video-title").fill(title)
@@ -560,7 +566,9 @@ class AparatClient:
                     # Category dropdown (#FField_category)
                     if cat_name:
                         try:
-                            await page.locator("#FField_category").click()
+                            cat_el = page.locator("#FField_category")
+                            await cat_el.scroll_into_view_if_needed()
+                            await cat_el.click()
                             await page.wait_for_timeout(500)
                             cat_opt = page.locator(f'#FField_category li.selectbox-item:has-text("{cat_name}")').first
                             if await cat_opt.count() > 0:
@@ -588,11 +596,20 @@ class AparatClient:
                     for t in effective_tags[:8]:
                         if len(selected_tag_texts) >= 5:
                             break
+                        tags_field = page.locator("#FField_tags")
+                        await tags_field.scroll_into_view_if_needed()
                         inp = page.locator('#FField_tags input[name="searchbar"]').first
                         if await inp.count() == 0 or not await inp.is_visible():
-                            await page.locator("#FField_tags .selectbox-trigger").first.click()
-                            await page.wait_for_timeout(350)
-                        await inp.click()
+                            trig = page.locator("#FField_tags .selectbox-trigger").first
+                            await trig.scroll_into_view_if_needed()
+                            await trig.click()
+                            try:
+                                await inp.wait_for(state="visible", timeout=10000)
+                            except Exception:
+                                await tags_field.click()
+                                await inp.wait_for(state="visible", timeout=10000)
+                        await inp.scroll_into_view_if_needed()
+                        await inp.click(timeout=60000)
                         await inp.fill("")
                         await inp.press_sequentially(t, delay=35)
                         await page.wait_for_timeout(750)
@@ -636,6 +653,7 @@ class AparatClient:
                         try:
                             cov_btn = page.locator('button:has-text("بارگذاری تصویر")').first
                             if await cov_btn.count() > 0:
+                                await cov_btn.scroll_into_view_if_needed()
                                 async with page.expect_file_chooser() as fc_cov:
                                     await cov_btn.click()
                                 await (await fc_cov.value).set_files(str(cover_path))
