@@ -245,31 +245,60 @@ class AparatClient:
         channel = await self.ensure_authenticated()
         uname = channel["username"]
         videos: list[dict[str, Any]] = []
+        seen_uids: set[str] = set()
 
         async with self._http(with_cookies=True) as client:
-            for ep in (
-                f"{BASE_URL}/api/fa/v1/video/video/list/username/{uname}/perpage/{min(limit, 100)}",
-                f"{BASE_URL}/api/fa/v1/video/video/list/username/{uname}",
-            ):
-                r = await client.get(ep)
-                if r.status_code == 200:
-                    items = r.json().get("data", [])
-                    for item in items:
-                        if item.get("type") != "Video":
-                            continue
-                        a = item.get("attributes", {})
-                        uid = a.get("uid") or str(item.get("id", ""))
-                        videos.append(
-                            {
-                                "uid": uid,
-                                "title": a.get("title", ""),
-                                "url": f"{BASE_URL}/v/{uid}",
-                                "duration": a.get("duration", 0),
-                                "visit_count": a.get("visit_cnt", 0),
-                                "sdate": a.get("sdate", ""),
-                            }
-                        )
-                    if videos:
+            # 1) Dashboard video list includes drafts & scheduled videos
+            r_dash = await client.get(
+                f"{BASE_URL}/api/fa/v1/dashboard/video/list",
+                params={"limit": min(limit, 100), "sort": "created_date", "sort_order": "desc"},
+            )
+            if r_dash.status_code == 200:
+                for item in r_dash.json().get("data", []):
+                    a = item.get("attributes", item)
+                    uid = str(a.get("uid") or item.get("uid") or item.get("id") or "")
+                    if not uid or uid in seen_uids:
+                        continue
+                    seen_uids.add(uid)
+                    videos.append(
+                        {
+                            "uid": uid,
+                            "title": a.get("title", ""),
+                            "status": a.get("status", a.get("process", "")),
+                            "url": f"{BASE_URL}/v/{uid}",
+                            "duration": a.get("duration", 0),
+                            "visit_count": a.get("visit_cnt", 0),
+                            "sdate": a.get("sdate", a.get("created_at", "")),
+                        }
+                    )
+
+            # 2) Public channel video list fallback/merge
+            if len(videos) < limit:
+                for ep in (
+                    f"{BASE_URL}/api/fa/v1/video/video/list/username/{uname}/perpage/{min(limit, 100)}",
+                    f"{BASE_URL}/api/fa/v1/video/video/list/username/{uname}",
+                ):
+                    r = await client.get(ep)
+                    if r.status_code == 200:
+                        for item in r.json().get("data", []):
+                            if item.get("type") != "Video":
+                                continue
+                            a = item.get("attributes", {})
+                            uid = str(a.get("uid") or item.get("id", ""))
+                            if not uid or uid in seen_uids:
+                                continue
+                            seen_uids.add(uid)
+                            videos.append(
+                                {
+                                    "uid": uid,
+                                    "title": a.get("title", ""),
+                                    "status": a.get("status", "published"),
+                                    "url": f"{BASE_URL}/v/{uid}",
+                                    "duration": a.get("duration", 0),
+                                    "visit_count": a.get("visit_cnt", 0),
+                                    "sdate": a.get("sdate", ""),
+                                }
+                            )
                         break
 
         videos = videos[:limit]
@@ -294,6 +323,7 @@ class AparatClient:
         async with self._http(with_cookies=True) as client:
             for ep in (
                 f"{BASE_URL}/api/fa/v1/video/playlist/list/username/{uname}",
+                f"{BASE_URL}/api/fa/v1/dashboard/playlist/list",
                 f"{BASE_URL}/api/fa/v1/video/playlist/user_playlists",
             ):
                 r = await client.get(ep)
@@ -323,7 +353,7 @@ class AparatClient:
             )
             page = await context.new_page()
             try:
-                await page.goto(f"{BASE_URL}/dashboard/playlists", wait_until="networkidle", timeout=45000)
+                await page.goto(f"{BASE_URL}/dashboard/myvideos/playlist", wait_until="networkidle", timeout=45000)
                 links = await page.locator('a[href*="/playlist/"]').all()
                 seen = set()
                 for lk in links:
@@ -372,8 +402,12 @@ class AparatClient:
             )
             page = await context.new_page()
             try:
-                await page.goto(f"{BASE_URL}/dashboard/playlists", wait_until="networkidle", timeout=45000)
+                await page.goto(f"{BASE_URL}/dashboard/myvideos/playlist", wait_until="networkidle", timeout=45000)
                 create_btn = page.locator("button:has-text('ایجاد'), button:has-text('جدید'), button:has-text('ساخت')").first
+                if await create_btn.count() == 0:
+                    raise AparatError(
+                        "Aparat playlist creation button not found in /dashboard/myvideos/playlist and API returned non-2xx."
+                    )
                 await create_btn.click(timeout=15000)
                 inp = page.locator('input[type="text"]').first
                 await inp.fill(title)
@@ -395,15 +429,44 @@ class AparatClient:
     async def _resolve_file(self, path_or_url: str, prefix: str) -> tuple[Path, bool]:
         """Return (local_path, is_temp_download)."""
         if path_or_url.startswith(("http://", "https://")):
-            parsed = urlparse(path_or_url)
-            ext = Path(parsed.path).suffix or (".mp4" if prefix == "vid" else ".jpg")
+            url = path_or_url
+            # Normalize Google Drive share links to direct download URL
+            m_gd = re.search(r"drive\.google\.com/(?:file/d/|open\?id=)([a-zA-Z0-9_-]+)", url)
+            if m_gd:
+                url = f"https://drive.usercontent.google.com/download?id={m_gd.group(1)}&export=download&confirm=t"
+
+            parsed = urlparse(url)
+            ext = Path(parsed.path).suffix
+            if not ext or len(ext) > 6:
+                ext = ".mp4" if prefix == "vid" else ".jpg"
             dest = self.tmp_dir / f"{prefix}_{uuid.uuid4().hex}{ext}"
-            async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=20.0), follow_redirects=True) as c:
-                async with c.stream("GET", path_or_url) as r:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(300.0, connect=20.0),
+                follow_redirects=True,
+                headers={"User-Agent": BROWSER_UA},
+            ) as c:
+                async with c.stream("GET", url) as r:
                     r.raise_for_status()
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    if any(bad in ctype for bad in ("text/html", "text/plain", "application/json")):
+                        raise AparatError(
+                            f"Download URL returned '{ctype}' instead of a media file (if using Google Drive, ensure 'Anyone with the link' sharing is enabled): {path_or_url}"
+                        )
                     with dest.open("wb") as f:
                         async for chunk in r.aiter_bytes(1024 * 1024):
                             f.write(chunk)
+
+            if not dest.exists() or dest.stat().st_size < 128:
+                size = dest.stat().st_size if dest.exists() else 0
+                dest.unlink(missing_ok=True)
+                raise AparatError(f"Downloaded file is empty or too small ({size} bytes): {path_or_url}")
+
+            head = dest.read_bytes()[:256].lstrip().lower()
+            if head.startswith((b"<!doctype", b"<html", b"<head", b"{")):
+                dest.unlink(missing_ok=True)
+                raise AparatError(
+                    f"Downloaded content is HTML/JSON instead of a valid media file (check permissions/direct URL): {path_or_url}"
+                )
             return dest, True
 
         p = Path(path_or_url)
@@ -459,14 +522,18 @@ class AparatClient:
                 )
                 page = await context.new_page()
                 captured_uid: list[str] = []
+                captured_errors: list[str] = []
 
                 async def on_response(resp):
-                    if "aparat.com/api/" in resp.url and resp.status in (200, 201):
+                    if "aparat.com/api/" in resp.url:
                         try:
                             txt_r = await resp.text()
-                            m = re.search(r'"uid"\s*:\s*"([a-zA-Z0-9]+)"', txt_r)
-                            if m:
-                                captured_uid.append(m.group(1))
+                            if resp.status in (200, 201):
+                                m = re.search(r'"uid"\s*:\s*"([a-zA-Z0-9]+)"', txt_r)
+                                if m:
+                                    captured_uid.append(m.group(1))
+                            elif resp.status >= 400:
+                                captured_errors.append(f"{resp.status} {resp.url}: {txt_r[:200]}")
                         except Exception:
                             pass
 
@@ -566,6 +633,10 @@ class AparatClient:
                         m_url = re.search(r"/v/([a-zA-Z0-9]+)", page.url)
                         if m_url:
                             uid = m_url.group(1)
+
+                    if not uid:
+                        err_detail = "; ".join(captured_errors[-3:]) if captured_errors else "No UID returned by Aparat upload/submit API."
+                        raise AparatError(f"Video upload failed (empty UID). page_url={page.url}. details={err_detail}")
                 finally:
                     await browser.close()
 
