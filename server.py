@@ -1,0 +1,128 @@
+import hmac
+import os
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+
+from aparat_client import AparatClient
+
+API_KEY = os.getenv("MCP_API_KEY", "").strip()
+client = AparatClient()
+
+mcp = MCPServer("aparat-mcp")
+
+
+@mcp.tool()
+async def verify_channel() -> dict[str, Any]:
+    """Verify and return the active Aparat channel name, username, and ID before/after uploads."""
+    return await client.verify_channel()
+
+
+@mcp.tool()
+async def whoami() -> dict[str, Any]:
+    """Alias for verify_channel: returns active Aparat channel identity."""
+    return await client.verify_channel()
+
+
+@mcp.tool()
+async def list_categories() -> list[dict[str, Any]]:
+    """List official Aparat video categories with their IDs and names."""
+    return await client.list_categories()
+
+
+@mcp.tool()
+async def list_my_videos(limit: int = 50, search_title: str = "") -> dict[str, Any]:
+    """List channel videos and check if a title already exists to avoid duplicate uploads."""
+    return await client.list_my_videos(limit=limit, search_title=search_title)
+
+
+@mcp.tool()
+async def list_playlists() -> list[dict[str, Any]]:
+    """List playlists in the active Aparat channel."""
+    return await client.list_playlists()
+
+
+@mcp.tool()
+async def create_playlist(title: str, description: str = "") -> dict[str, Any]:
+    """Create a new playlist in the active Aparat channel (e.g., per book series)."""
+    return await client.create_playlist(title=title, description=description)
+
+
+@mcp.tool()
+async def upload_video(
+    file_path_or_url: str,
+    title: str,
+    description: str = "",
+    tags: list[str] | str = "",
+    category_id: str | int = "3",
+    playlist_id: str | None = None,
+    cover_path_or_url: str | None = None,
+    status: str = "draft",
+) -> dict[str, Any]:
+    """Upload a video (from local server path or HTTP URL) to Aparat with metadata, category, playlist, optional cover, and status (draft/private/public)."""
+    return await client.upload_video(
+        file_path_or_url=file_path_or_url,
+        title=title,
+        description=description,
+        tags=tags,
+        category_id=category_id,
+        playlist_id=playlist_id,
+        cover_path_or_url=cover_path_or_url,
+        status=status,
+    )
+
+
+@mcp.tool()
+async def get_video_status(uid: str) -> dict[str, Any]:
+    """Check video processing status by UID and return Aparat URL plus iframe & script embed codes."""
+    return await client.get_video_status(uid=uid)
+
+
+@mcp.tool()
+async def delete_video(uid: str) -> dict[str, Any]:
+    """Delete a video by UID from the active Aparat channel."""
+    return await client.delete_video(uid=uid)
+
+
+mcp_app = mcp.streamable_http_app(
+    streamable_http_path="/",
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async with mcp.session_manager.run():
+        yield
+
+
+app = FastAPI(title="Aparat MCP Server", version="1.0.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def api_key_middleware(request: Request, call_next):
+    if request.url.path in ("/health", "/aparat-mcp/health"):
+        return await call_next(request)
+    provided = request.headers.get("x-api-key", "")
+    if not API_KEY or not hmac.compare_digest(provided, API_KEY):
+        return JSONResponse({"error": "Unauthorized: invalid or missing X-API-Key"}, status_code=401)
+    return await call_next(request)
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "aparat-mcp",
+        "transport": "streamable-http",
+        "credentials_configured": client.credentials_configured(),
+    }
+
+
+app.mount("/mcp", mcp_app)
+app.mount("/", mcp_app)

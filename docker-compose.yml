@@ -1,0 +1,17 @@
+services:
+  aparat-mcp:
+    build: .
+    container_name: aparat-mcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8797:8797"
+    volumes:
+      - ./tmp_uploads:/app/tmp_uploads
+      - ./data:/app/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

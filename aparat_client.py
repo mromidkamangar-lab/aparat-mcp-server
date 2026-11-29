@@ -1,0 +1,654 @@
+import asyncio
+import hashlib
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from playwright.async_api import async_playwright
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+BASE_URL = "https://www.aparat.com"
+
+
+class AparatError(RuntimeError):
+    pass
+
+
+def build_embed_codes(uid: str) -> dict[str, str]:
+    """Generate Aparat iframe and script embed snippets for a video UID."""
+    iframe = (
+        f'<div class="h_iframe-aparat_embed_frame">'
+        f'<span style="display: block;padding-top: 57%"></span>'
+        f'<iframe src="https://www.aparat.com/video/video/embed/videohash/{uid}/vt/frame" '
+        f'allowFullScreen="true" webkitallowfullscreen="true" mozallowfullscreen="true"></iframe>'
+        f"</div>"
+    )
+    script = (
+        f'<div id="{uid}">'
+        f'<script type="text/JavaScript" '
+        f'src="https://www.aparat.com/embed/{uid}?data[rnddiv]={uid}&data[responsive]=yes">'
+        f"</script></div>"
+    )
+    return {"embed_iframe": iframe, "embed_script": script}
+
+
+class AparatClient:
+    """Async Aparat client using v1 JSON API with Playwright headless fallback."""
+
+    def __init__(self) -> None:
+        self.tmp_dir = Path(os.getenv("TMP_UPLOAD_DIR", "/app/tmp_uploads"))
+        self.data_dir = Path(os.getenv("DATA_DIR", "/app/data"))
+        self.state_file = self.data_dir / "pw_storage_state.json"
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._auth_lock = asyncio.Lock()
+
+    @property
+    def username(self) -> str:
+        return os.getenv("APARAT_USERNAME", "").strip()
+
+    @property
+    def password(self) -> str:
+        return os.getenv("APARAT_PASSWORD", "").strip()
+
+    @property
+    def expected_channel(self) -> str:
+        return os.getenv("APARAT_CHANNEL_NAME", "").strip()
+
+    def credentials_configured(self) -> bool:
+        return bool(self.username and self.password)
+
+    def _load_cookies_dict(self) -> dict[str, str]:
+        if not self.state_file.exists():
+            return {}
+        try:
+            state = json.loads(self.state_file.read_text(encoding="utf-8"))
+            return {
+                c["name"]: c["value"]
+                for c in state.get("cookies", [])
+                if "aparat.com" in c.get("domain", "")
+            }
+        except Exception:
+            return {}
+
+    def _http(self, with_cookies: bool = True) -> httpx.AsyncClient:
+        headers = {
+            "User-Agent": BROWSER_UA,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"{BASE_URL}/",
+            "Origin": BASE_URL,
+        }
+        cookies = self._load_cookies_dict() if with_cookies else {}
+        return httpx.AsyncClient(
+            headers=headers,
+            cookies=cookies,
+            timeout=httpx.Timeout(60.0, connect=15.0),
+            follow_redirects=True,
+        )
+
+    async def _playwright_login(self) -> dict[str, Any]:
+        if not self.credentials_configured():
+            raise AparatError(
+                "APARAT_USERNAME / APARAT_PASSWORD are not configured in .env on the server."
+            )
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            context = await browser.new_context(
+                user_agent=BROWSER_UA,
+                locale="fa-IR",
+            )
+            page = await context.new_page()
+            try:
+                await page.goto(f"{BASE_URL}/signin", wait_until="domcontentloaded", timeout=45000)
+                await page.wait_for_timeout(1500)
+
+                # Step 1: enter username/phone/email
+                user_input = page.locator(
+                    'input[name="account"], input[name="username"], input[type="text"], input[type="email"]'
+                ).first
+                await user_input.wait_for(state="visible", timeout=15000)
+                await user_input.fill(self.username)
+
+                submit_btn = page.locator('button[type="submit"]').first
+                await submit_btn.click()
+                await page.wait_for_timeout(1500)
+
+                # Step 2: enter password
+                pass_input = page.locator('input[type="password"]').first
+                await pass_input.wait_for(state="visible", timeout=15000)
+                await pass_input.fill(self.password)
+
+                submit_btn2 = page.locator('button[type="submit"]').first
+                await submit_btn2.click()
+
+                # Wait for redirect away from /signin
+                await page.wait_for_url(
+                    lambda url: "/signin" not in url, timeout=25000
+                )
+                await page.wait_for_timeout(1500)
+                await context.storage_state(path=str(self.state_file))
+            finally:
+                await browser.close()
+
+        return await self.verify_channel(force_login=False)
+
+    async def ensure_authenticated(self) -> dict[str, Any]:
+        async with self._auth_lock:
+            if not self.credentials_configured():
+                raise AparatError(
+                    "APARAT_USERNAME / APARAT_PASSWORD are not set in .env."
+                )
+            if self.state_file.exists():
+                try:
+                    info = await self.verify_channel(force_login=False)
+                    if info.get("authenticated"):
+                        return info
+                except Exception:
+                    pass
+            return await self._playwright_login()
+
+    async def verify_channel(self, force_login: bool = True) -> dict[str, Any]:
+        if not self.credentials_configured():
+            raise AparatError(
+                "APARAT_USERNAME / APARAT_PASSWORD are not configured in .env."
+            )
+
+        async with self._http(with_cookies=True) as client:
+            # 1. Verify authenticated session via upload_config (returns active user/channel id)
+            auth_uid = None
+            r_auth = await client.get(f"{BASE_URL}/api/fa/v1/video/upload/upload_config")
+            if r_auth.status_code == 200:
+                j_auth = r_auth.json()
+                if isinstance(j_auth, dict) and j_auth.get("data", {}).get("id"):
+                    auth_uid = str(j_auth["data"]["id"])
+
+            if not auth_uid and force_login:
+                return await self._playwright_login()
+
+            # 2. Fetch profile metadata by channel username or login username
+            target_user = self.expected_channel or self.username
+            profile_data = None
+            for ep in (
+                f"{BASE_URL}/api/fa/v1/user/user/information/username/{target_user}",
+                f"{BASE_URL}/api/fa/v1/user/user/information/username/{self.username}",
+            ):
+                r = await client.get(ep)
+                if r.status_code == 200:
+                    j = r.json()
+                    if isinstance(j, dict) and j.get("data"):
+                        profile_data = j["data"]
+                        break
+
+        if not profile_data and force_login:
+            return await self._playwright_login()
+
+        if not profile_data:
+            raise AparatError("Could not fetch Aparat channel profile.")
+
+        attrs = profile_data.get("attributes", {})
+        uname = attrs.get("username") or self.username
+        cname = attrs.get("name") or attrs.get("channel_name") or uname
+        cid = str(profile_data.get("id") or attrs.get("userid") or attrs.get("id") or "")
+        authenticated = bool(auth_uid) and (not auth_uid or not cid or auth_uid == cid)
+
+        matches_expected = True
+        if self.expected_channel:
+            matches_expected = self.expected_channel.lower() in (
+                uname.lower(),
+                cname.lower(),
+            )
+
+        return {
+            "authenticated": authenticated,
+            "channel_name": cname,
+            "username": uname,
+            "channel_id": cid,
+            "channel_url": f"{BASE_URL}/{uname}",
+            "matches_expected": matches_expected,
+            "verified": authenticated and matches_expected,
+        }
+
+    async def list_categories(self) -> list[dict[str, Any]]:
+        async with self._http(with_cookies=False) as client:
+            r = await client.get(f"{BASE_URL}/api/fa/v1/video/category/list")
+            r.raise_for_status()
+            data = r.json().get("data", [])
+            result = []
+            for item in data:
+                attrs = item.get("attributes", {})
+                result.append(
+                    {
+                        "id": str(item.get("id") or attrs.get("id", "")),
+                        "name": attrs.get("name", ""),
+                        "link": attrs.get("link", ""),
+                        "video_count": attrs.get("videoCnt", ""),
+                    }
+                )
+            return result
+
+    async def list_my_videos(
+        self, limit: int = 50, search_title: str = ""
+    ) -> dict[str, Any]:
+        channel = await self.ensure_authenticated()
+        uname = channel["username"]
+        videos: list[dict[str, Any]] = []
+
+        async with self._http(with_cookies=True) as client:
+            for ep in (
+                f"{BASE_URL}/api/fa/v1/video/video/list/username/{uname}/perpage/{min(limit, 100)}",
+                f"{BASE_URL}/api/fa/v1/video/video/list/username/{uname}",
+            ):
+                r = await client.get(ep)
+                if r.status_code == 200:
+                    items = r.json().get("data", [])
+                    for item in items:
+                        if item.get("type") != "Video":
+                            continue
+                        a = item.get("attributes", {})
+                        uid = a.get("uid") or str(item.get("id", ""))
+                        videos.append(
+                            {
+                                "uid": uid,
+                                "title": a.get("title", ""),
+                                "url": f"{BASE_URL}/v/{uid}",
+                                "duration": a.get("duration", 0),
+                                "visit_count": a.get("visit_cnt", 0),
+                                "sdate": a.get("sdate", ""),
+                            }
+                        )
+                    if videos:
+                        break
+
+        videos = videos[:limit]
+        matches = []
+        if search_title.strip():
+            q = search_title.strip().lower()
+            matches = [v for v in videos if q in v["title"].lower()]
+
+        return {
+            "channel": uname,
+            "total_returned": len(videos),
+            "duplicate_found": len(matches) > 0,
+            "matching_videos": matches,
+            "videos": videos,
+        }
+
+    async def list_playlists(self) -> list[dict[str, Any]]:
+        channel = await self.ensure_authenticated()
+        uname = channel["username"]
+        playlists: list[dict[str, Any]] = []
+
+        async with self._http(with_cookies=True) as client:
+            for ep in (
+                f"{BASE_URL}/api/fa/v1/video/playlist/list/username/{uname}",
+                f"{BASE_URL}/api/fa/v1/video/playlist/user_playlists",
+            ):
+                r = await client.get(ep)
+                if r.status_code == 200:
+                    items = r.json().get("data", [])
+                    for item in items:
+                        a = item.get("attributes", {})
+                        pid = str(item.get("id") or a.get("id", ""))
+                        playlists.append(
+                            {
+                                "id": pid,
+                                "title": a.get("title", "") or a.get("name", ""),
+                                "video_count": a.get("cnt", a.get("video_cnt", 0)),
+                                "url": f"{BASE_URL}/playlist/{pid}",
+                            }
+                        )
+                    if playlists:
+                        return playlists
+
+        # Playwright fallback on dashboard playlists page
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            context = await browser.new_context(
+                storage_state=str(self.state_file), user_agent=BROWSER_UA, locale="fa-IR"
+            )
+            page = await context.new_page()
+            try:
+                await page.goto(f"{BASE_URL}/dashboard/playlists", wait_until="networkidle", timeout=45000)
+                links = await page.locator('a[href*="/playlist/"]').all()
+                seen = set()
+                for lk in links:
+                    href = await lk.get_attribute("href") or ""
+                    m = re.search(r"/playlist/(\d+)", href)
+                    if m and m.group(1) not in seen:
+                        seen.add(m.group(1))
+                        txt = (await lk.inner_text()).strip()
+                        playlists.append(
+                            {
+                                "id": m.group(1),
+                                "title": txt,
+                                "url": f"{BASE_URL}/playlist/{m.group(1)}",
+                            }
+                        )
+            finally:
+                await browser.close()
+        return playlists
+
+    async def create_playlist(self, title: str, description: str = "") -> dict[str, Any]:
+        await self.ensure_authenticated()
+        async with self._http(with_cookies=True) as client:
+            r = await client.post(
+                f"{BASE_URL}/api/fa/v1/video/playlist/create",
+                json={"title": title, "description": description},
+            )
+            if r.status_code in (200, 201):
+                j = r.json()
+                data = j.get("data", {})
+                pid = str(data.get("id") or "")
+                if pid:
+                    return {
+                        "created": True,
+                        "id": pid,
+                        "title": title,
+                        "url": f"{BASE_URL}/playlist/{pid}",
+                    }
+
+        # Playwright fallback
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            context = await browser.new_context(
+                storage_state=str(self.state_file), user_agent=BROWSER_UA, locale="fa-IR"
+            )
+            page = await context.new_page()
+            try:
+                await page.goto(f"{BASE_URL}/dashboard/playlists", wait_until="networkidle", timeout=45000)
+                create_btn = page.locator("button:has-text('ایجاد'), button:has-text('جدید'), button:has-text('ساخت')").first
+                await create_btn.click(timeout=15000)
+                inp = page.locator('input[type="text"]').first
+                await inp.fill(title)
+                if description:
+                    ta = page.locator("textarea").first
+                    if await ta.count() > 0:
+                        await ta.fill(description)
+                save_btn = page.locator('button[type="submit"], button:has-text("ثبت"), button:has-text("ایجاد")').last
+                await save_btn.click()
+                await page.wait_for_timeout(2000)
+                await context.storage_state(path=str(self.state_file))
+            finally:
+                await browser.close()
+
+        pls = await self.list_playlists()
+        matched = [pl for pl in pls if pl.get("title") == title]
+        return matched[0] if matched else {"created": True, "title": title}
+
+    async def _resolve_file(self, path_or_url: str, prefix: str) -> tuple[Path, bool]:
+        """Return (local_path, is_temp_download)."""
+        if path_or_url.startswith(("http://", "https://")):
+            parsed = urlparse(path_or_url)
+            ext = Path(parsed.path).suffix or (".mp4" if prefix == "vid" else ".jpg")
+            dest = self.tmp_dir / f"{prefix}_{uuid.uuid4().hex}{ext}"
+            async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=20.0), follow_redirects=True) as c:
+                async with c.stream("GET", path_or_url) as r:
+                    r.raise_for_status()
+                    with dest.open("wb") as f:
+                        async for chunk in r.aiter_bytes(1024 * 1024):
+                            f.write(chunk)
+            return dest, True
+
+        p = Path(path_or_url)
+        if not p.exists() or not p.is_file():
+            raise AparatError(f"File not found on server: {path_or_url}")
+        return p, False
+
+    async def upload_video(
+        self,
+        file_path_or_url: str,
+        title: str,
+        description: str = "",
+        tags: list[str] | str = "",
+        category_id: str | int = "3",
+        playlist_id: str | None = None,
+        cover_path_or_url: str | None = None,
+        status: str = "draft",
+    ) -> dict[str, Any]:
+        channel_before = await self.ensure_authenticated()
+        if not channel_before.get("verified"):
+            raise AparatError(f"Channel verification failed before upload: {channel_before}")
+
+        video_path, vid_is_temp = await self._resolve_file(file_path_or_url, "vid")
+        cover_path = None
+        cov_is_temp = False
+        if cover_path_or_url:
+            cover_path, cov_is_temp = await self._resolve_file(cover_path_or_url, "cov")
+
+        if isinstance(tags, list):
+            tag_list = [t.strip() for t in tags if t.strip()]
+        else:
+            tag_list = [t.strip() for t in re.split(r"[,،\-]+", tags or "") if t.strip()]
+
+        # Resolve category name for React dropdown if numeric id provided
+        cat_name = ""
+        try:
+            cats = await self.list_categories()
+            for ct in cats:
+                if str(ct["id"]) == str(category_id):
+                    cat_name = ct["name"]
+                    break
+        except Exception:
+            pass
+
+        uid = ""
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+                )
+                context = await browser.new_context(
+                    storage_state=str(self.state_file), user_agent=BROWSER_UA, locale="fa-IR"
+                )
+                page = await context.new_page()
+                captured_uid: list[str] = []
+
+                async def on_response(resp):
+                    if "aparat.com/api/" in resp.url and resp.status in (200, 201):
+                        try:
+                            txt_r = await resp.text()
+                            m = re.search(r'"uid"\s*:\s*"([a-zA-Z0-9]+)"', txt_r)
+                            if m:
+                                captured_uid.append(m.group(1))
+                        except Exception:
+                            pass
+
+                page.on("response", on_response)
+                try:
+                    await page.goto(f"{BASE_URL}/reactupload", wait_until="networkidle", timeout=60000)
+                    await page.wait_for_timeout(1500)
+
+                    # Attach video file to the dropzone file input (nth(1))
+                    file_inputs = page.locator('input[type="file"]')
+                    idx = 1 if await file_inputs.count() > 1 else 0
+                    await file_inputs.nth(idx).set_input_files(str(video_path))
+
+                    # Wait until Aparat finishes upload and reveals #video-title
+                    await page.locator("#video-title").wait_for(state="visible", timeout=120000)
+
+                    # Title
+                    await page.locator("#video-title").fill(title)
+
+                    # Description
+                    if description:
+                        await page.locator("#video-description").fill(description)
+
+                    # Category dropdown (#FField_category)
+                    if cat_name:
+                        try:
+                            await page.locator("#FField_category").click()
+                            await page.wait_for_timeout(500)
+                            cat_opt = page.locator(f'#FField_category li.selectbox-item:has-text("{cat_name}")').first
+                            if await cat_opt.count() > 0:
+                                await cat_opt.click()
+                                await page.wait_for_timeout(300)
+                            else:
+                                await page.keyboard.press("Escape")
+                                await page.wait_for_timeout(200)
+                        except Exception:
+                            await page.keyboard.press("Escape")
+
+                    # Tags (#FField_tags, minimum 3 tags in Aparat)
+                    effective_tags = list(tag_list)
+                    while len(effective_tags) < 3:
+                        effective_tags.append(["آموزش", "ویدیو", "زبان"][len(effective_tags)])
+                    try:
+                        await page.locator("#FField_tags").click()
+                        await page.wait_for_timeout(400)
+                        for t in effective_tags[:5]:
+                            inp = page.locator("#FField_tags input").last
+                            await inp.fill(t)
+                            await page.wait_for_timeout(600)
+                            opt = page.locator("#FField_tags li.selectbox-item").first
+                            if await opt.count() > 0:
+                                await opt.click()
+                            else:
+                                await inp.press("Enter")
+                            await page.wait_for_timeout(300)
+                    except Exception:
+                        pass
+                    await page.keyboard.press("Escape")
+                    await page.wait_for_timeout(300)
+
+                    # Optional cover image
+                    if cover_path:
+                        try:
+                            cov_btn = page.locator('button:has-text("بارگذاری تصویر")').first
+                            if await cov_btn.count() > 0:
+                                async with page.expect_file_chooser() as fc_cov:
+                                    await cov_btn.click()
+                                await (await fc_cov.value).set_files(str(cover_path))
+                                await page.wait_for_timeout(1500)
+                        except Exception:
+                            pass
+
+                    # Publish/Save button
+                    st_lower = (status or "draft").strip().lower()
+                    if st_lower in ("draft", "پیشنویس", "پیش‌نویس", "private", "خصوصی"):
+                        pub_mode = page.locator('text="انتشار در همین لحظه"').first
+                        if await pub_mode.count() > 0:
+                            await pub_mode.click()
+                            await page.wait_for_timeout(400)
+                            draft_opt = page.locator('li.selectbox-item:has-text("ذخیره و عدم انتشار"), li.selectbox-item:has-text("پیش‌نویس")').first
+                            if await draft_opt.count() > 0:
+                                await draft_opt.click()
+                                await page.wait_for_timeout(400)
+                            else:
+                                await page.keyboard.press("Escape")
+                                await page.wait_for_timeout(300)
+
+                    await page.keyboard.press("Escape")
+                    submit_btn = page.locator('button[type="submit"]:has-text("انتشار"), button[type="submit"]:has-text("ذخیره")').first
+                    await submit_btn.click()
+                    await page.wait_for_timeout(6000)
+                    await context.storage_state(path=str(self.state_file))
+
+                    if captured_uid:
+                        uid = captured_uid[-1]
+                    else:
+                        m_url = re.search(r"/v/([a-zA-Z0-9]+)", page.url)
+                        if m_url:
+                            uid = m_url.group(1)
+                finally:
+                    await browser.close()
+
+            channel_after = await self.verify_channel(force_login=False)
+            embeds = build_embed_codes(uid) if uid else {"embed_iframe": "", "embed_script": ""}
+            return {
+                "uid": uid,
+                "url": f"{BASE_URL}/v/{uid}" if uid else "",
+                "status": status,
+                "category_id": str(category_id),
+                "playlist_id": playlist_id,
+                "channel_before": channel_before,
+                "channel_after": channel_after,
+                **embeds,
+            }
+        finally:
+            if vid_is_temp and video_path.exists():
+                video_path.unlink(missing_ok=True)
+            if cov_is_temp and cover_path and cover_path.exists():
+                cover_path.unlink(missing_ok=True)
+
+    async def get_video_status(self, uid: str) -> dict[str, Any]:
+        async with self._http(with_cookies=True) as client:
+            r = await client.get(
+                f"{BASE_URL}/api/fa/v1/video/video/show/videohash/{uid}",
+                params={"pr": "1", "mf": "1"},
+            )
+            if r.status_code != 200:
+                return {"uid": uid, "http_status": r.status_code, "found": False}
+            j = r.json()
+            data = j.get("data", {})
+            attrs = data.get("attributes", {})
+            embeds = build_embed_codes(uid)
+            return {
+                "uid": uid,
+                "found": bool(data),
+                "title": attrs.get("title", ""),
+                "process": attrs.get("process", attrs.get("status", "")),
+                "duration": attrs.get("duration", 0),
+                "url": f"{BASE_URL}/v/{uid}",
+                **embeds,
+            }
+
+    async def delete_video(self, uid: str) -> dict[str, Any]:
+        await self.ensure_authenticated()
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            context = await browser.new_context(
+                storage_state=str(self.state_file),
+                user_agent=BROWSER_UA,
+                locale="fa-IR",
+                viewport={"width": 1366, "height": 900},
+            )
+            page = await context.new_page()
+            try:
+                await page.goto(f"{BASE_URL}/dashboard/myvideos", wait_until="networkidle", timeout=45000)
+                await page.wait_for_timeout(1500)
+                link = page.locator(f'a[href*="{uid}"]').first
+                if await link.count() == 0:
+                    return {"uid": uid, "deleted": False, "reason": "Video not found in /dashboard/myvideos"}
+
+                await link.hover(force=True)
+                await page.wait_for_timeout(300)
+
+                more_btn = link.locator("..").locator('button[aria-label="گزینه‌های بیشتر"]').first
+                if await more_btn.count() == 0:
+                    more_btn = page.locator('button[aria-label="گزینه‌های بیشتر"]').first
+                await more_btn.click()
+                await page.wait_for_timeout(600)
+
+                del_opt = page.locator(':text("حذف ویدیو")').first
+                if await del_opt.count() == 0:
+                    return {"uid": uid, "deleted": False, "reason": "Delete menu option not found"}
+                await del_opt.click()
+                await page.wait_for_timeout(800)
+
+                confirm = page.locator('button:has-text("حذف ویدیو")').last
+                await confirm.click()
+                await page.wait_for_timeout(3000)
+
+                remaining = await page.locator(f'a[href*="{uid}"]').count()
+                return {"uid": uid, "deleted": remaining == 0, "method": "playwright"}
+            finally:
+                await browser.close()
