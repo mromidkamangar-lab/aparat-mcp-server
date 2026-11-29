@@ -566,31 +566,68 @@ class AparatClient:
                             if await cat_opt.count() > 0:
                                 await cat_opt.click()
                                 await page.wait_for_timeout(300)
-                            else:
-                                await page.keyboard.press("Escape")
-                                await page.wait_for_timeout(200)
+                            await page.keyboard.press("Escape")
+                            await page.locator("#video-title").click()
+                            await page.wait_for_timeout(250)
                         except Exception:
                             await page.keyboard.press("Escape")
 
-                    # Tags (#FField_tags, minimum 3 tags in Aparat)
-                    effective_tags = list(tag_list)
-                    while len(effective_tags) < 3:
-                        effective_tags.append(["آموزش", "ویدیو", "زبان"][len(effective_tags)])
-                    try:
-                        await page.locator("#FField_tags").click()
-                        await page.wait_for_timeout(400)
-                        for t in effective_tags[:5]:
-                            inp = page.locator("#FField_tags input").last
-                            await inp.fill(t)
-                            await page.wait_for_timeout(600)
-                            opt = page.locator("#FField_tags li.selectbox-item").first
-                            if await opt.count() > 0:
-                                await opt.click()
-                            else:
-                                await inp.press("Enter")
-                            await page.wait_for_timeout(300)
-                    except Exception:
-                        pass
+                    # Tags (#FField_tags, minimum 3 unique tags in Aparat)
+                    effective_tags: list[str] = []
+                    for t in tag_list:
+                        t_clean = t.strip()
+                        if t_clean and t_clean not in effective_tags:
+                            effective_tags.append(t_clean)
+                    for fb in ["آموزش", "ویدیو", "زبان", "معرفی", "فرهنگ"]:
+                        if len(effective_tags) >= 3:
+                            break
+                        if fb not in effective_tags:
+                            effective_tags.append(fb)
+
+                    selected_tag_texts: set[str] = set()
+                    for t in effective_tags[:8]:
+                        if len(selected_tag_texts) >= 5:
+                            break
+                        inp = page.locator('#FField_tags input[name="searchbar"]').first
+                        if await inp.count() == 0 or not await inp.is_visible():
+                            await page.locator("#FField_tags .selectbox-trigger").first.click()
+                            await page.wait_for_timeout(350)
+                        await inp.click()
+                        await inp.fill("")
+                        await inp.press_sequentially(t, delay=35)
+                        await page.wait_for_timeout(750)
+
+                        opts = page.locator("#FField_tags li.selectbox-item")
+                        opt_count = await opts.count()
+                        picked = False
+                        # 1) Prefer exact match not already selected
+                        for oi in range(min(opt_count, 10)):
+                            o_el = opts.nth(oi)
+                            o_txt = (await o_el.inner_text()).strip()
+                            if o_txt == t and o_txt not in selected_tag_texts:
+                                await o_el.click()
+                                selected_tag_texts.add(o_txt)
+                                picked = True
+                                break
+                        # 2) Otherwise click add-item-btn for custom tag if available
+                        if not picked:
+                            add_btn = page.locator('#FField_tags button.add-item-btn, #FField_tags button[aria-label="add"]').first
+                            if await add_btn.count() > 0 and await add_btn.is_visible():
+                                await add_btn.click()
+                                selected_tag_texts.add(t)
+                                picked = True
+                        # 3) Fallback: first unselected suggestion
+                        if not picked:
+                            for oi in range(min(opt_count, 10)):
+                                o_el = opts.nth(oi)
+                                o_txt = (await o_el.inner_text()).strip()
+                                if o_txt and o_txt not in selected_tag_texts:
+                                    await o_el.click()
+                                    selected_tag_texts.add(o_txt)
+                                    picked = True
+                                    break
+                        await page.wait_for_timeout(300)
+
                     await page.keyboard.press("Escape")
                     await page.wait_for_timeout(300)
 
