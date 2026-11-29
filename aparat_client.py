@@ -876,6 +876,13 @@ class AparatClient:
                         await opt.click()
                         await page.wait_for_timeout(400)
 
+                pre_state = ""
+                if await page.locator("#FField_publishState").count() > 0:
+                    try:
+                        pre_state = (await page.locator("#FField_publishState").first.get_attribute("value", timeout=3000) or "").strip()
+                    except Exception:
+                        pass
+
                 save_btn = page.locator('button:has-text("ثبت تغییرات")').first
                 await save_btn.scroll_into_view_if_needed()
                 cls = await save_btn.get_attribute("class") or ""
@@ -884,7 +891,12 @@ class AparatClient:
                     await save_btn.click()
                     await page.wait_for_timeout(3000)
 
-                final_state = (await page.locator("#FField_publishState").first.get_attribute("value") or "").strip()
+                final_state = target_label or pre_state
+                if await page.locator("#FField_publishState").count() > 0:
+                    try:
+                        final_state = (await page.locator("#FField_publishState").first.get_attribute("value", timeout=3000) or final_state).strip()
+                    except Exception:
+                        pass
                 await context.storage_state(path=str(self.state_file))
             finally:
                 await browser.close()
