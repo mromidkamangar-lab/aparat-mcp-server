@@ -623,20 +623,47 @@ class AparatClient:
 
                     await page.keyboard.press("Escape")
                     submit_btn = page.locator('button[type="submit"]:has-text("انتشار"), button[type="submit"]:has-text("ذخیره")').first
-                    await submit_btn.click()
-                    await page.wait_for_timeout(6000)
-                    await context.storage_state(path=str(self.state_file))
 
-                    if captured_uid:
-                        uid = captured_uid[-1]
-                    else:
+                    # Wait until video file upload finishes (button enabled & no active upload %)
+                    for _ in range(360):
+                        disabled = await submit_btn.is_disabled()
+                        aria_dis = (await submit_btn.get_attribute("aria-disabled")) == "true"
+                        body_txt = await page.locator("body").inner_text()
+                        uploading = ("در حال بارگذاری" in body_txt) or ("درحال بارگذاری" in body_txt)
+                        if not disabled and not aria_dis and not uploading:
+                            break
+                        await page.wait_for_timeout(500)
+
+                    await submit_btn.click()
+
+                    # Poll up to 25s for UID from API response or URL redirect
+                    for _ in range(50):
+                        if captured_uid:
+                            uid = captured_uid[-1]
+                            break
                         m_url = re.search(r"/v/([a-zA-Z0-9]+)", page.url)
                         if m_url:
                             uid = m_url.group(1)
+                            break
+                        await page.wait_for_timeout(500)
+
+                    await context.storage_state(path=str(self.state_file))
 
                     if not uid:
+                        alerts = []
+                        try:
+                            alerts = await page.eval_on_selector_all(
+                                '[role="alert"], .toast, [class*="error"], [class*="alert"]',
+                                "els => els.map(e => e.innerText.trim()).filter(Boolean).slice(0, 5)",
+                            )
+                        except Exception:
+                            pass
+                        vid_sz = video_path.stat().st_size if video_path.exists() else 0
+                        cov_sz = cover_path.stat().st_size if (cover_path and cover_path.exists()) else 0
                         err_detail = "; ".join(captured_errors[-3:]) if captured_errors else "No UID returned by Aparat upload/submit API."
-                        raise AparatError(f"Video upload failed (empty UID). page_url={page.url}. details={err_detail}")
+                        raise AparatError(
+                            f"Video upload failed (empty UID). video_bytes={vid_sz}, cover_bytes={cov_sz}, page_url={page.url}, alerts={alerts}, api_errors={err_detail}"
+                        )
                 finally:
                     await browser.close()
 

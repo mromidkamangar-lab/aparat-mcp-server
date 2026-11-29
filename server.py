@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from aparat_client import AparatClient
@@ -15,41 +16,50 @@ client = AparatClient()
 
 mcp = MCPServer("aparat-mcp")
 
+async def _run_tool(coro):
+    try:
+        return await coro
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+
 
 @mcp.tool()
 async def verify_channel() -> dict[str, Any]:
     """Verify and return the active Aparat channel name, username, and ID before/after uploads."""
-    return await client.verify_channel()
+    return await _run_tool(client.verify_channel())
 
 
 @mcp.tool()
 async def whoami() -> dict[str, Any]:
     """Alias for verify_channel: returns active Aparat channel identity."""
-    return await client.verify_channel()
+    return await _run_tool(client.verify_channel())
 
 
 @mcp.tool()
 async def list_categories() -> list[dict[str, Any]]:
     """List official Aparat video categories with their IDs and names."""
-    return await client.list_categories()
+    return await _run_tool(client.list_categories())
 
 
 @mcp.tool()
 async def list_my_videos(limit: int = 50, search_title: str = "") -> dict[str, Any]:
     """List channel videos and check if a title already exists to avoid duplicate uploads."""
-    return await client.list_my_videos(limit=limit, search_title=search_title)
+    return await _run_tool(client.list_my_videos(limit=limit, search_title=search_title))
 
 
 @mcp.tool()
 async def list_playlists() -> list[dict[str, Any]]:
     """List playlists in the active Aparat channel."""
-    return await client.list_playlists()
+    return await _run_tool(client.list_playlists())
 
 
 @mcp.tool()
 async def create_playlist(title: str, description: str = "") -> dict[str, Any]:
     """Create a new playlist in the active Aparat channel (e.g., per book series)."""
-    return await client.create_playlist(title=title, description=description)
+    return await _run_tool(client.create_playlist(title=title, description=description))
 
 
 @mcp.tool()
@@ -64,7 +74,7 @@ async def upload_video(
     status: str = "draft",
 ) -> dict[str, Any]:
     """Upload a video (from local server path or HTTP URL) to Aparat with metadata, category, playlist, optional cover, and status (draft/private/public)."""
-    return await client.upload_video(
+    return await _run_tool(client.upload_video(
         file_path_or_url=file_path_or_url,
         title=title,
         description=description,
@@ -73,19 +83,19 @@ async def upload_video(
         playlist_id=playlist_id,
         cover_path_or_url=cover_path_or_url,
         status=status,
-    )
+    ))
 
 
 @mcp.tool()
 async def get_video_status(uid: str) -> dict[str, Any]:
     """Check video processing status by UID and return Aparat URL plus iframe & script embed codes."""
-    return await client.get_video_status(uid=uid)
+    return await _run_tool(client.get_video_status(uid=uid))
 
 
 @mcp.tool()
 async def delete_video(uid: str) -> dict[str, Any]:
     """Delete a video by UID from the active Aparat channel."""
-    return await client.delete_video(uid=uid)
+    return await _run_tool(client.delete_video(uid=uid))
 
 
 mcp_app = mcp.streamable_http_app(
