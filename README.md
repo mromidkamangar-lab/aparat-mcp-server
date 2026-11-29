@@ -58,7 +58,9 @@
 | `list_playlists` | دریافت لیست پلی‌لیست‌های کانال | — |
 | `create_playlist` | ساخت پلی‌لیست جدید در کانال | `title: str`, `description: str = ""` |
 | `upload_video` | آپلود ویدیو (از مسیر سرور یا URL) همراه با متادیتا، تگ، دسته‌بندی، کاور و وضعیت | `file_path_or_url: str`, `title: str`, `description: str = ""`, `tags: list[str] \| str = ""`, `category_id: str \| int = "3"`, `playlist_id: str \| None = None`, `cover_path_or_url: str \| None = None`, `status: str = "draft"` |
-| `get_video_status` | بررسی وضعیت پردازش ویدیو و دریافت لینک و کدهای Embed | `uid: str` |
+| `get_video_status` | بررسی وضعیت پردازش ویدیو و دریافت لینک، آدرس کاور و کدهای Embed | `uid: str` |
+| `update_video` | تغییر وضعیت (`public`/`draft`)، عنوان یا توضیحات ویدیوی موجود و بازگشت لینک و `cover_url` | `uid: str`, `status: str \| None = None`, `title: str \| None = None`, `description: str \| None = None` |
+| `publish_video` | انتشار عمومی ویدیوی پیش‌نویس و بازگشت لینک عمومی، `cover_url` و کدهای Embed | `uid: str` |
 | `delete_video` | حذف ویدیو از کانال با استفاده از `uid` | `uid: str` |
 
 ---

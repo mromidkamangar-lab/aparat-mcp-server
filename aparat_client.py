@@ -758,6 +758,7 @@ class AparatClient:
                 "title": attrs.get("title", ""),
                 "process": attrs.get("process", attrs.get("status", "")),
                 "duration": attrs.get("duration", 0),
+                "cover_url": attrs.get("big_poster") or attrs.get("medium_poster") or attrs.get("small_poster") or "",
                 "url": f"{BASE_URL}/v/{uid}",
                 **embeds,
             }
@@ -805,3 +806,103 @@ class AparatClient:
                 return {"uid": uid, "deleted": remaining == 0, "method": "playwright"}
             finally:
                 await browser.close()
+
+    async def update_video(
+        self,
+        uid: str,
+        status: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        channel = await self.ensure_authenticated()
+        if not channel.get("verified"):
+            raise AparatError(f"Channel verification failed: {channel}")
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            context = await browser.new_context(
+                storage_state=str(self.state_file),
+                user_agent=BROWSER_UA,
+                locale="fa-IR",
+                viewport={"width": 1366, "height": 900},
+            )
+            page = await context.new_page()
+            try:
+                await page.goto(
+                    f"{BASE_URL}/dashboard/video/detail?v={uid}",
+                    wait_until="networkidle",
+                    timeout=45000,
+                )
+                await page.wait_for_timeout(1500)
+
+                if await page.locator("#FField_publishState").count() == 0 and await page.locator("#FField_title").count() == 0:
+                    raise AparatError(f"Video {uid} not found or edit page failed to load (url={page.url})")
+
+                if title is not None:
+                    t_inp = page.locator("#FField_title").first
+                    await t_inp.scroll_into_view_if_needed()
+                    await t_inp.fill(title)
+                    await page.wait_for_timeout(200)
+
+                if description is not None:
+                    d_inp = page.locator("#FField_descr").first
+                    await d_inp.scroll_into_view_if_needed()
+                    await d_inp.fill(description)
+                    await page.wait_for_timeout(200)
+
+                target_label = None
+                if status is not None:
+                    st_lower = status.strip().lower()
+                    if st_lower in ("public", "published", "عمومی", "انتشار", "انتشار عمومی"):
+                        target_label = "انتشار عمومی"
+                    elif st_lower in ("draft", "private", "پیشنویس", "پیش‌نویس", "خصوصی", "عدم انتشار"):
+                        target_label = "ذخیره و عدم انتشار"
+                    else:
+                        raise AparatError(f"Unsupported status '{status}'. Use 'public' or 'draft'.")
+
+                    ps = page.locator("#FField_publishState").first
+                    await ps.scroll_into_view_if_needed()
+                    current_val = (await ps.get_attribute("value") or "").strip()
+                    if current_val != target_label:
+                        await ps.click()
+                        await page.wait_for_timeout(500)
+                        opt = page.locator(f'.text-wrapper:has-text("{target_label}")').first
+                        if await opt.count() == 0:
+                            opt = page.locator(f':text("{target_label}")').first
+                        if await opt.count() == 0:
+                            raise AparatError(f"Status option '{target_label}' not found on edit page.")
+                        await opt.click()
+                        await page.wait_for_timeout(400)
+
+                save_btn = page.locator('button:has-text("ثبت تغییرات")').first
+                await save_btn.scroll_into_view_if_needed()
+                cls = await save_btn.get_attribute("class") or ""
+                is_disabled = (await save_btn.is_disabled()) or ("disabled" in cls.split())
+                if not is_disabled:
+                    await save_btn.click()
+                    await page.wait_for_timeout(3000)
+
+                final_state = (await page.locator("#FField_publishState").first.get_attribute("value") or "").strip()
+                await context.storage_state(path=str(self.state_file))
+            finally:
+                await browser.close()
+
+        info = await self.get_video_status(uid)
+        return {
+            "updated": True,
+            "uid": uid,
+            "status": "public" if final_state == "انتشار عمومی" else ("draft" if "عدم انتشار" in final_state else final_state),
+            "aparat_publish_state": final_state,
+            "url": f"{BASE_URL}/v/{uid}",
+            "cover_url": info.get("cover_url", ""),
+            "process": info.get("process", ""),
+            "title": info.get("title", ""),
+            "embed_iframe": info.get("embed_iframe", ""),
+            "embed_script": info.get("embed_script", ""),
+            "channel": channel,
+        }
+
+    async def publish_video(self, uid: str) -> dict[str, Any]:
+        return await self.update_video(uid=uid, status="public")

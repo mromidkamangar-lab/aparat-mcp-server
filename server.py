@@ -93,6 +93,23 @@ async def get_video_status(uid: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def update_video(
+    uid: str,
+    status: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+) -> dict[str, Any]:
+    """Update an existing Aparat video's status ('public' or 'draft'), title, or description, and return its public URL, cover_url, and embed codes."""
+    return await _run_tool(client.update_video(uid=uid, status=status, title=title, description=description))
+
+
+@mcp.tool()
+async def publish_video(uid: str) -> dict[str, Any]:
+    """Publish an existing draft Aparat video (sets status to 'public') and return its public URL, cover_url, and embed codes."""
+    return await _run_tool(client.publish_video(uid=uid))
+
+
+@mcp.tool()
 async def delete_video(uid: str) -> dict[str, Any]:
     """Delete a video by UID from the active Aparat channel."""
     return await _run_tool(client.delete_video(uid=uid))
