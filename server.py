@@ -72,8 +72,10 @@ async def upload_video(
     playlist_id: str | None = None,
     cover_path_or_url: str | None = None,
     status: str = "draft",
+    description_parts: dict[str, Any] | None = None,
+    append_defaults: bool = False,
 ) -> dict[str, Any]:
-    """Upload a video (from local server path or HTTP URL) to Aparat with metadata, category, playlist, optional cover, and status (draft/private/public)."""
+    """Upload a video to Aparat with normalized plain-text description (or structured description_parts + optional channel defaults), category, playlist, optional cover, and status."""
     return await _run_tool(client.upload_video(
         file_path_or_url=file_path_or_url,
         title=title,
@@ -83,6 +85,8 @@ async def upload_video(
         playlist_id=playlist_id,
         cover_path_or_url=cover_path_or_url,
         status=status,
+        description_parts=description_parts,
+        append_defaults=append_defaults,
     ))
 
 
@@ -98,15 +102,40 @@ async def update_video(
     status: str | None = None,
     title: str | None = None,
     description: str | None = None,
+    description_parts: dict[str, Any] | None = None,
+    append_defaults: bool = False,
 ) -> dict[str, Any]:
-    """Update an existing Aparat video's status ('public' or 'draft'), title, or description, and return its public URL, cover_url, and embed codes."""
-    return await _run_tool(client.update_video(uid=uid, status=status, title=title, description=description))
+    """Update an existing Aparat video's status ('public' or 'draft'), title, or normalized description / description_parts (with optional channel defaults)."""
+    return await _run_tool(client.update_video(
+        uid=uid,
+        status=status,
+        title=title,
+        description=description,
+        description_parts=description_parts,
+        append_defaults=append_defaults,
+    ))
 
 
 @mcp.tool()
 async def publish_video(uid: str) -> dict[str, Any]:
     """Publish an existing draft Aparat video (sets status to 'public') and return its public URL, cover_url, and embed codes."""
     return await _run_tool(client.publish_video(uid=uid))
+
+
+@mcp.tool()
+async def get_channel_defaults(channel: str | None = None) -> dict[str, Any]:
+    """Get saved per-channel default description sections and footer."""
+    return await _run_tool(client.get_channel_defaults(channel=channel))
+
+
+@mcp.tool()
+async def set_channel_defaults(
+    footer: str = "",
+    sections: list[dict[str, Any]] | None = None,
+    channel: str | None = None,
+) -> dict[str, Any]:
+    """Save per-channel default description sections and footer (auto-normalized) for append_defaults=true."""
+    return await _run_tool(client.set_channel_defaults(footer=footer, sections=sections, channel=channel))
 
 
 @mcp.tool()

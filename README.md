@@ -57,10 +57,12 @@
 | `list_my_videos` | لیست ویدیوهای کانال و جستجو بر اساس عنوان | `limit: int = 50`, `search_title: str = ""` |
 | `list_playlists` | دریافت لیست پلی‌لیست‌های کانال | — |
 | `create_playlist` | ساخت پلی‌لیست جدید در کانال | `title: str`, `description: str = ""` |
-| `upload_video` | آپلود ویدیو (از مسیر سرور یا URL) همراه با متادیتا، تگ، دسته‌بندی، کاور و وضعیت | `file_path_or_url: str`, `title: str`, `description: str = ""`, `tags: list[str] \| str = ""`, `category_id: str \| int = "3"`, `playlist_id: str \| None = None`, `cover_path_or_url: str \| None = None`, `status: str = "draft"` |
+| `upload_video` | آپلود ویدیو (از مسیر سرور یا URL) همراه با متادیتا، توضیحات نرمال‌شده یا ساختاریافته (`description_parts`)، تگ، دسته‌بندی، کاور و وضعیت | `file_path_or_url: str`, `title: str`, `description: str = ""`, `tags: list[str] \| str = ""`, `category_id: str \| int = "3"`, `playlist_id: str \| None = None`, `cover_path_or_url: str \| None = None`, `status: str = "draft"`, `description_parts: dict \| None = None`, `append_defaults: bool = False` |
 | `get_video_status` | بررسی وضعیت پردازش ویدیو و دریافت لینک، آدرس کاور و کدهای Embed | `uid: str` |
-| `update_video` | تغییر وضعیت (`public`/`draft`)، عنوان یا توضیحات ویدیوی موجود و بازگشت لینک و `cover_url` | `uid: str`, `status: str \| None = None`, `title: str \| None = None`, `description: str \| None = None` |
+| `update_video` | تغییر وضعیت (`public`/`draft`)، عنوان یا توضیحات نرمال‌شده/`description_parts` ویدیوی موجود | `uid: str`, `status: str \| None = None`, `title: str \| None = None`, `description: str \| None = None`, `description_parts: dict \| None = None`, `append_defaults: bool = False` |
 | `publish_video` | انتشار عمومی ویدیوی پیش‌نویس و بازگشت لینک عمومی، `cover_url` و کدهای Embed | `uid: str` |
+| `get_channel_defaults` | دریافت بخش‌ها و پاورقی پیش‌فرض ذخیره‌شده برای کانال | `channel: str \| None = None` |
+| `set_channel_defaults` | ذخیره بخش‌ها و پاورقی پیش‌فرض کانال برای استفاده با `append_defaults=true` | `footer: str = ""`, `sections: list[dict] \| None = None`, `channel: str \| None = None` |
 | `delete_video` | حذف ویدیو از کانال با استفاده از `uid` | `uid: str` |
 
 ---

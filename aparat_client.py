@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html
 import json
 import os
 import re
@@ -21,6 +22,64 @@ BASE_URL = "https://www.aparat.com"
 
 class AparatError(RuntimeError):
     pass
+
+
+MAX_DESCRIPTION_LENGTH = 2000
+
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F1E0-\U0001F1FF"
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE0E\U0000FE0F"
+    "\U0000200D"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def normalize_aparat_description(text: str) -> str:
+    """Normalize Aparat description: plain text only, no HTML entities/emojis/©, em-dash to hyphen, preserve line breaks."""
+    s = html.unescape(text or "")
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("\u2014", "-")  # em-dash -> hyphen
+    s = s.replace("\u00a9", "")   # drop copyright symbol ©
+    s = _EMOJI_RE.sub("", s)
+    lines = [line.rstrip(" \t") for line in s.split("\n")]
+    return "\n".join(lines).strip("\n")
+
+
+def build_description_from_parts(parts: dict[str, Any]) -> str:
+    """Build structured plain-text description from title, intro, sections, and footer."""
+    blocks: list[str] = []
+    title = (parts.get("title") or "").strip()
+    if title:
+        blocks.append(title)
+
+    intro = (parts.get("intro") or "").strip()
+    if intro:
+        blocks.append(intro)
+
+    for sec in parts.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        heading = (sec.get("heading") or "").strip()
+        lines: list[str] = []
+        if sec.get("items"):
+            lines = [f"• {str(it).strip()}" for it in sec["items"] if str(it).strip()]
+        elif sec.get("text"):
+            txt = str(sec["text"]).strip()
+            if txt:
+                lines = [txt]
+        if lines:
+            block = (f"{heading}:\n" if heading else "") + "\n".join(lines)
+            blocks.append(block)
+
+    footer = (parts.get("footer") or "").strip()
+    if footer:
+        blocks.append(footer)
+
+    return "\n\n".join(blocks)
 
 
 def build_embed_codes(uid: str) -> dict[str, str]:
@@ -159,6 +218,81 @@ class AparatClient:
                 except Exception:
                     pass
             return await self._playwright_login()
+
+    @property
+    def defaults_file(self) -> Path:
+        return self.data_dir / "channel_defaults.json"
+
+    def _load_all_defaults(self) -> dict[str, Any]:
+        if self.defaults_file.exists():
+            try:
+                return json.loads(self.defaults_file.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        return {}
+
+    async def get_channel_defaults(self, channel: str | None = None) -> dict[str, Any]:
+        uname = (channel or "").strip()
+        if not uname:
+            ch = await self.ensure_authenticated()
+            uname = ch["username"]
+        all_defs = self._load_all_defaults()
+        entry = all_defs.get(uname, {"sections": [], "footer": ""})
+        return {"channel": uname, "sections": entry.get("sections", []), "footer": entry.get("footer", "")}
+
+    async def set_channel_defaults(
+        self,
+        footer: str = "",
+        sections: list[dict[str, Any]] | None = None,
+        channel: str | None = None,
+    ) -> dict[str, Any]:
+        uname = (channel or "").strip()
+        if not uname:
+            ch = await self.ensure_authenticated()
+            uname = ch["username"]
+        all_defs = self._load_all_defaults()
+        clean_sections: list[dict[str, Any]] = []
+        for sec in sections or []:
+            if not isinstance(sec, dict):
+                continue
+            s_out: dict[str, Any] = {}
+            if sec.get("heading"):
+                s_out["heading"] = normalize_aparat_description(str(sec["heading"]))
+            if sec.get("items"):
+                s_out["items"] = [normalize_aparat_description(str(it)) for it in sec["items"] if str(it).strip()]
+            elif sec.get("text"):
+                s_out["text"] = normalize_aparat_description(str(sec["text"]))
+            if s_out:
+                clean_sections.append(s_out)
+        clean_footer = normalize_aparat_description(footer or "")
+        all_defs[uname] = {"sections": clean_sections, "footer": clean_footer}
+        self.defaults_file.write_text(json.dumps(all_defs, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"saved": True, "channel": uname, "sections": clean_sections, "footer": clean_footer}
+
+    def _prepare_description(
+        self,
+        description: str | None,
+        description_parts: dict[str, Any] | None,
+        append_defaults: bool,
+        channel_username: str,
+    ) -> str | None:
+        if description is None and description_parts is None and not append_defaults:
+            return None
+        base = build_description_from_parts(description_parts) if description_parts is not None else (description or "")
+        if append_defaults:
+            entry = self._load_all_defaults().get(channel_username, {})
+            if entry.get("sections") or entry.get("footer"):
+                def_block = build_description_from_parts(
+                    {"sections": entry.get("sections", []), "footer": entry.get("footer", "")}
+                )
+                if def_block:
+                    base = f"{base}\n\n{def_block}" if base.strip() else def_block
+        final_desc = normalize_aparat_description(base)
+        if len(final_desc) > MAX_DESCRIPTION_LENGTH:
+            raise AparatError(
+                f"Description length ({len(final_desc)} chars) exceeds Aparat maximum ({MAX_DESCRIPTION_LENGTH} chars)."
+            )
+        return final_desc
 
     async def verify_channel(self, force_login: bool = True) -> dict[str, Any]:
         if not self.credentials_configured():
@@ -484,10 +618,19 @@ class AparatClient:
         playlist_id: str | None = None,
         cover_path_or_url: str | None = None,
         status: str = "draft",
+        description_parts: dict[str, Any] | None = None,
+        append_defaults: bool = False,
     ) -> dict[str, Any]:
         channel_before = await self.ensure_authenticated()
         if not channel_before.get("verified"):
             raise AparatError(f"Channel verification failed before upload: {channel_before}")
+
+        final_desc = self._prepare_description(
+            description=description,
+            description_parts=description_parts,
+            append_defaults=append_defaults,
+            channel_username=channel_before["username"],
+        ) or ""
 
         video_path, vid_is_temp = await self._resolve_file(file_path_or_url, "vid")
         cover_path = None
@@ -559,9 +702,9 @@ class AparatClient:
                     # Title
                     await page.locator("#video-title").fill(title)
 
-                    # Description
-                    if description:
-                        await page.locator("#video-description").fill(description)
+                    # Description (normalized plain text)
+                    if final_desc:
+                        await page.locator("#video-description").fill(final_desc)
 
                     # Category dropdown (#FField_category)
                     if cat_name:
@@ -728,6 +871,8 @@ class AparatClient:
                 "uid": uid,
                 "url": f"{BASE_URL}/v/{uid}" if uid else "",
                 "status": status,
+                "description": final_desc,
+                "description_length": len(final_desc),
                 "category_id": str(category_id),
                 "playlist_id": playlist_id,
                 "channel_before": channel_before,
@@ -813,10 +958,19 @@ class AparatClient:
         status: str | None = None,
         title: str | None = None,
         description: str | None = None,
+        description_parts: dict[str, Any] | None = None,
+        append_defaults: bool = False,
     ) -> dict[str, Any]:
         channel = await self.ensure_authenticated()
         if not channel.get("verified"):
             raise AparatError(f"Channel verification failed: {channel}")
+
+        final_desc = self._prepare_description(
+            description=description,
+            description_parts=description_parts,
+            append_defaults=append_defaults,
+            channel_username=channel["username"],
+        )
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(
@@ -846,10 +1000,10 @@ class AparatClient:
                     await t_inp.fill(title)
                     await page.wait_for_timeout(200)
 
-                if description is not None:
+                if final_desc is not None:
                     d_inp = page.locator("#FField_descr").first
                     await d_inp.scroll_into_view_if_needed()
-                    await d_inp.fill(description)
+                    await d_inp.fill(final_desc)
                     await page.wait_for_timeout(200)
 
                 target_label = None
@@ -891,6 +1045,13 @@ class AparatClient:
                     await save_btn.click()
                     await page.wait_for_timeout(3000)
 
+                stored_desc = final_desc
+                if await page.locator("#FField_descr").count() > 0:
+                    try:
+                        stored_desc = await page.locator("#FField_descr").first.input_value(timeout=2000)
+                    except Exception:
+                        pass
+
                 final_state = target_label or pre_state
                 if await page.locator("#FField_publishState").count() > 0:
                     try:
@@ -911,6 +1072,8 @@ class AparatClient:
             "cover_url": info.get("cover_url", ""),
             "process": info.get("process", ""),
             "title": info.get("title", ""),
+            "description": stored_desc if stored_desc is not None else "",
+            "description_length": len(stored_desc) if stored_desc is not None else 0,
             "embed_iframe": info.get("embed_iframe", ""),
             "embed_script": info.get("embed_script", ""),
             "channel": channel,
