@@ -901,6 +901,7 @@ class AparatClient:
                 "uid": uid,
                 "found": bool(data),
                 "title": attrs.get("title", ""),
+                "description": attrs.get("description", ""),
                 "process": attrs.get("process", attrs.get("status", "")),
                 "duration": attrs.get("duration", 0),
                 "cover_url": attrs.get("big_poster") or attrs.get("medium_poster") or attrs.get("small_poster") or "",
@@ -994,17 +995,43 @@ class AparatClient:
                 if await page.locator("#FField_publishState").count() == 0 and await page.locator("#FField_title").count() == 0:
                     raise AparatError(f"Video {uid} not found or edit page failed to load (url={page.url})")
 
+                save_api_responses: list[tuple[int, str, str]] = []
+
+                async def on_edit_resp(resp):
+                    if "aparat.com/api/" in resp.url and resp.request.method in ("POST", "PUT", "PATCH"):
+                        try:
+                            save_api_responses.append((resp.status, resp.url, (await resp.text())[:300]))
+                        except Exception:
+                            save_api_responses.append((resp.status, resp.url, ""))
+
+                page.on("response", on_edit_resp)
+
+                changed_any = False
                 if title is not None:
                     t_inp = page.locator("#FField_title").first
                     await t_inp.scroll_into_view_if_needed()
-                    await t_inp.fill(title)
-                    await page.wait_for_timeout(200)
+                    cur_t = await t_inp.input_value()
+                    if cur_t != title:
+                        changed_any = True
+                        await t_inp.click()
+                        await t_inp.fill(title)
+                        await t_inp.type(" ")
+                        await t_inp.press("Backspace")
+                        await t_inp.press("Tab")
+                        await page.wait_for_timeout(250)
 
                 if final_desc is not None:
                     d_inp = page.locator("#FField_descr").first
                     await d_inp.scroll_into_view_if_needed()
-                    await d_inp.fill(final_desc)
-                    await page.wait_for_timeout(200)
+                    cur_d = await d_inp.input_value()
+                    if cur_d != final_desc:
+                        changed_any = True
+                        await d_inp.click()
+                        await d_inp.fill(final_desc)
+                        await d_inp.type(" ")
+                        await d_inp.press("Backspace")
+                        await d_inp.press("Tab")
+                        await page.wait_for_timeout(300)
 
                 target_label = None
                 if status is not None:
@@ -1037,20 +1064,28 @@ class AparatClient:
                     except Exception:
                         pass
 
+                if target_label is not None and pre_state != target_label:
+                    changed_any = True
+
                 save_btn = page.locator('button:has-text("ثبت تغییرات")').first
                 await save_btn.scroll_into_view_if_needed()
                 cls = await save_btn.get_attribute("class") or ""
                 is_disabled = (await save_btn.is_disabled()) or ("disabled" in cls.split())
+                if is_disabled and changed_any:
+                    raise AparatError(
+                        "Save button (ثبت تغییرات) remained disabled after editing fields; changes were not submitted."
+                    )
                 if not is_disabled:
+                    save_api_responses.clear()
                     await save_btn.click()
-                    await page.wait_for_timeout(3000)
-
-                stored_desc = final_desc
-                if await page.locator("#FField_descr").count() > 0:
-                    try:
-                        stored_desc = await page.locator("#FField_descr").first.input_value(timeout=2000)
-                    except Exception:
-                        pass
+                    for _ in range(20):
+                        if save_api_responses:
+                            break
+                        await page.wait_for_timeout(500)
+                    await page.wait_for_timeout(1000)
+                    bad_resps = [r for r in save_api_responses if r[0] >= 400]
+                    if bad_resps:
+                        raise AparatError(f"Aparat rejected edit save: {bad_resps[0]}")
 
                 final_state = target_label or pre_state
                 if await page.locator("#FField_publishState").count() > 0:
@@ -1072,8 +1107,8 @@ class AparatClient:
             "cover_url": info.get("cover_url", ""),
             "process": info.get("process", ""),
             "title": info.get("title", ""),
-            "description": stored_desc if stored_desc is not None else "",
-            "description_length": len(stored_desc) if stored_desc is not None else 0,
+            "description": info.get("description", ""),
+            "description_length": len(info.get("description", "")),
             "embed_iframe": info.get("embed_iframe", ""),
             "embed_script": info.get("embed_script", ""),
             "channel": channel,
