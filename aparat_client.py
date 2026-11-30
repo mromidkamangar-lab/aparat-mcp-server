@@ -18,6 +18,7 @@ BROWSER_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 BASE_URL = "https://www.aparat.com"
+APARAT_CDP_URL = os.getenv("APARAT_CDP_URL", "").strip()
 
 
 class AparatError(RuntimeError):
@@ -152,6 +153,16 @@ class AparatClient:
             cookies=cookies,
             timeout=httpx.Timeout(60.0, connect=15.0),
             follow_redirects=True,
+        )
+
+    async def _launch_browser(self, p):
+        if APARAT_CDP_URL:
+            try:
+                return await p.chromium.connect_over_cdp(APARAT_CDP_URL, timeout=10000)
+            except Exception:
+                pass
+        return await p.chromium.launch(
+            headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
         )
 
     async def _playwright_login(self) -> dict[str, Any]:
@@ -479,9 +490,7 @@ class AparatClient:
 
         # Playwright fallback on dashboard playlists page
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
-            )
+            browser = await self._launch_browser(p)
             context = await browser.new_context(
                 storage_state=str(self.state_file), user_agent=BROWSER_UA, locale="fa-IR"
             )
@@ -528,9 +537,7 @@ class AparatClient:
 
         # Playwright fallback
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
-            )
+            browser = await self._launch_browser(p)
             context = await browser.new_context(
                 storage_state=str(self.state_file), user_agent=BROWSER_UA, locale="fa-IR"
             )
@@ -657,9 +664,7 @@ class AparatClient:
         uid = ""
         try:
             async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
-                )
+                browser = await self._launch_browser(p)
                 context = await browser.new_context(
                     storage_state=str(self.state_file), user_agent=BROWSER_UA, locale="fa-IR"
                 )
@@ -912,9 +917,7 @@ class AparatClient:
     async def delete_video(self, uid: str) -> dict[str, Any]:
         await self.ensure_authenticated()
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
-            )
+            browser = await self._launch_browser(p)
             context = await browser.new_context(
                 storage_state=str(self.state_file),
                 user_agent=BROWSER_UA,
@@ -974,9 +977,7 @@ class AparatClient:
         )
 
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
-            )
+            browser = await self._launch_browser(p)
             context = await browser.new_context(
                 storage_state=str(self.state_file),
                 user_agent=BROWSER_UA,

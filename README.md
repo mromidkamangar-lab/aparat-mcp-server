@@ -151,6 +151,20 @@ curl -X POST "https://your-domain.com/aparat-mcp/" \
 
 ---
 
+## 🚀 پشتیبانی از Obscura (مرورگر فوق‌سبک Rust/CDP)
+
+این پروژه از **[Obscura](https://github.com/h4ckf0r0day/obscura)** (موتور مرورگر بدون سر نوشته‌شده با Rust و V8، مصرف رم حدود **۳۰ مگابایت** به جای ۲۰۰+ مگابایت کروم، همراه با **Anti-Detect / Stealth** داخلی) پشتیبانی می‌کند:
+
+1. **نصب و اجرای Obscura روی سرور:**
+   ```bash
+   curl -fsSL -LO https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-x86_64-linux.tar.gz
+   tar xzf obscura-x86_64-linux.tar.gz && chmod +x obscura && mv obscura /usr/local/bin/
+   obscura serve --host 127.0.0.1 --port 9222 --stealth --workers 2
+   ```
+2. **اتصال به Aparat MCP:** کافیست متغیر محیطی `APARAT_CDP_URL=http://127.0.0.1:9222` (یا `http://host.docker.internal:9222` در Docker) را در `.env` قرار دهید. در صورت در دسترس نبودن CDP، سیستم به‌صورت خودکار به Chromium داخلی fallback می‌کند.
+
+---
+
 ## 🔒 نکات امنیتی (Security Best Practices)
 
 1. هرگز فایل‌های `.env`، `api_key.txt` و پوشه `data/` (شامل `pw_storage_state.json`) را در مخزن گیت یا محیط عمومی قرار ندهید.
